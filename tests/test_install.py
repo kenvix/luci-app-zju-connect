@@ -124,6 +124,20 @@ class InstallerTests(unittest.TestCase):
     def test_unknown_file_is_rejected_before_writes(self):
         self.assert_rejected_before_writes([("usr/share/unapproved/file", b"unexpected")])
 
+    @unittest.skipUnless(os.name == "posix", "POSIX package mode checks only")
+    def test_package_archive_marks_runtime_binary_executable(self):
+        case_dir = temporary_directory("zju-package-modes-")
+        source_root = case_dir / "source"
+        binary = source_root / "root/usr/bin/zju-connect"
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b"runtime binary placeholder")
+        archive = case_dir / "application.tar.gz"
+
+        packager.build(source_root, archive)
+
+        with tarfile.open(archive) as package:
+            self.assertEqual(package.getmember("usr/bin/zju-connect").mode, 0o755)
+
     @unittest.skipUnless(os.name == "posix", "POSIX file mode checks only")
     def test_installed_file_and_directory_permissions(self):
         case_dir = temporary_directory("zju-install-modes-")
