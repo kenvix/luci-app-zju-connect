@@ -4,6 +4,9 @@
 var zh = {
 	'Your networks. Your routing rules.': '指定访问网段，自主管理路由。',
 	'Enter an absolute path.':'请输入绝对路径。',
+	'Enter an authentication response or select captcha points.':'请输入认证信息，或先按顺序点击验证码。',
+	'Captcha expired. Reconnect to obtain a new image.':'验证码已过期，请重新连接以获取新验证码。',
+	'Captcha expires in %s seconds.':'验证码将在 %s 秒后过期。',
 	'Connection':'连接', 'Authentication':'认证', 'Routing':'路由', 'Proxy':'代理', 'Tunnel':'隧道',
 	'Advanced':'高级', 'Diagnostics':'诊断', 'Enable client':'启用客户端', 'Routing mode':'路由模式',
 	'Custom IPv4 networks only':'仅自定义 IPv4 网段', 'Proxy listeners only':'仅代理服务',

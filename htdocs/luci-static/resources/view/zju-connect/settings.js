@@ -130,8 +130,9 @@ return view.extend({
 		var actionOutput = E('pre', { 'class':'zc-output' });
 		var authInput = E('input', { 'type': 'password', 'autocomplete': 'off',
 			'placeholder': tr('Code, callback URL, or captcha JSON') });
-		var coords = [], currentImage = '';
+		var coords = [], currentImage = '', captchaExpiresAt = 0;
 		var coordText = E('span');
+		var captchaNotice = E('p', {'class':'zc-note'});
 		var captchaImage = E('img', { 'class':'zc-captcha', 'style':'display:none',
 			'click': function(ev) {
 				var image = ev.currentTarget, rect = image.getBoundingClientRect();
@@ -140,6 +141,12 @@ return view.extend({
 				coordText.textContent = JSON.stringify(coords);
 			} });
 		function sendResponse(value) {
+			if (coords.length && captchaExpiresAt && Date.now() >= captchaExpiresAt)
+				throw new Error(tr('Captcha expired. Reconnect to obtain a new image.'));
+			if (!value.trim() && coords.length)
+				value = JSON.stringify({coordinates: coords, width: captchaImage.naturalWidth, height: captchaImage.naturalHeight});
+			if (!value.trim())
+				throw new Error(tr('Enter an authentication response or select captcha points.'));
 			return api.respond(value).then(checked).then(function() {
 				authInput.value = ''; coords = []; coordText.textContent = '';
 				ui.addNotification(null, E('p', {}, tr('Authentication response submitted.')), 'info');
@@ -156,7 +163,10 @@ return view.extend({
 				errorNode.textContent = state.error || '';
 				errorNode.style.display = state.error ? '' : 'none';
 				logsNode.value = checked(values[1]).lines ? values[1].lines.join('\n') : '';
-				var image = checked(values[2]).image || '';
+				var captcha = checked(values[2]), image = captcha.image || '';
+				captchaExpiresAt = image && captcha.expires_in != null ? Date.now() + captcha.expires_in * 1000 : 0;
+				captchaNotice.textContent = !image ? '' : captcha.expired ? tr('Captcha expired. Reconnect to obtain a new image.') :
+					tr('Captcha expires in %s seconds.').replace('%s', captcha.expires_in);
 				if (image !== currentImage) {
 					currentImage = image; coords = []; coordText.textContent = '';
 					if (image) captchaImage.src = image;
@@ -198,7 +208,7 @@ return view.extend({
 		]);
 		var authPanel = E('div', {}, [
 			E('p', {'class':'zc-note'}, tr('Enter the code or callback URL requested in the client log. Click captcha points in order, or enter the text shown in the image.')),
-			captchaImage, E('p', {}, [coordText]),
+			captchaImage, captchaNotice, E('p', {}, [coordText]),
 			E('div', {'class':'zc-auth-row'}, [authInput, button(tr('Submit response'), function() { return sendResponse(authInput.value); }, 'zc-primary')]),
 			E('div', {'class':'zc-actions', 'style':'margin-top:10px'}, [button(tr('Submit selected points'), function() {
 				if (!coords.length) throw new Error(tr('Select captcha points first.'));

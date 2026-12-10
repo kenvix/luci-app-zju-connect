@@ -26,7 +26,7 @@
 | 路由器系统 | 使用现代 LuCI、procd 和 firewall4/nftables 的 OpenWrt 或 ImmortalWrt |
 | 已测试系统 | ImmortalWrt 25.12.2，x86_64，Linux 6.12.103 |
 | VPN 程序 | 官方 zju-connect v1.3.1，安装到 `/usr/bin/zju-connect` |
-| 运行依赖 | LuCI、rpcd、Python 3、ip-full、nftables、firewall4、kmod-tun |
+| 运行依赖 | LuCI、rpcd、Python 3、ip-full、nftables、firewall4、kmod-tun、conntrack |
 | 自定义 TUN 路由 | IPv4；当前上游 TUN 尚不支持 IPv6 |
 
 Release 中的安装归档仅包含本应用，不包含 zju-connect 程序和依赖，也不作为 APK/IPK 软件包登记。APK/IPK 可使用仓库中的标准 LuCI Makefile，在对应版本的 OpenWrt SDK 或构建树中生成。
@@ -55,13 +55,13 @@ python tools/deploy.py --host root@192.168.1.1 --port 22
 
 从 [Release](https://github.com/kenvix/luci-app-zju-connect/releases/latest) 下载以下两个文件，并上传至路由器的同一个目录：
 
-- `luci-app-zju-connect-0.1.0-openwrt.tar.gz`
+- `luci-app-zju-connect-0.1.1-openwrt.tar.gz`
 - `install.py`
 
 以 root 身份在路由器上执行：
 
 ```sh
-python3 install.py luci-app-zju-connect-0.1.0-openwrt.tar.gz
+python3 install.py luci-app-zju-connect-0.1.1-openwrt.tar.gz
 ```
 
 安装脚本会检查基本环境、保留已有 UCI 配置，并将被覆盖的文件备份到 root 的回收目录。它会注册启动脚本、重启 rpcd 以加载接口；首次安装后，VPN 客户端保持停用。
@@ -69,7 +69,7 @@ python3 install.py luci-app-zju-connect-0.1.0-openwrt.tar.gz
 若路由器使用 APK，可按需安装运行依赖：
 
 ```sh
-apk add luci-base rpcd python3 ip-full nftables firewall4 kmod-tun
+apk add luci-base rpcd python3 ip-full nftables firewall4 kmod-tun conntrack
 ```
 
 随后将对应架构的官方 zju-connect 程序安装到 `/usr/bin/zju-connect` 并赋予执行权限。
@@ -122,7 +122,7 @@ make package/luci-app-zju-connect/compile V=s
 | IPv4 路由表 | `20220` |
 | 策略规则优先级 | `100` |
 | nftables 表 | `inet zju_connect` |
-| 上游 TUN 接口 | `ZJU-Connect` |
+| 上游 TUN 接口 | 自动识别实际名称，例如 `ZJU-Connect0` |
 
 系统本地地址路由仍保持优先。其他 VPN、透明代理或策略路由程序若使用更高优先级的规则，也会影响最终出口。
 
@@ -166,7 +166,7 @@ node --check htdocs/luci-static/resources/zju-connect/i18n.js
 生成安装归档：
 
 ```powershell
-python tools/package.py --output dist/luci-app-zju-connect-0.1.0-openwrt.tar.gz
+python tools/package.py --output dist/luci-app-zju-connect-0.1.1-openwrt.tar.gz
 ```
 
 `tests/integration_openwrt.py` 只允许在名称为 `zju-luci-test-20261210` 的专用网络命名空间中运行。它使用真实 ip/nft 命令检查自定义路由、直连例外、断线阻断、防火墙恢复，以及模拟客户端的认证提交和进程停止。

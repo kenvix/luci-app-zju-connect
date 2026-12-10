@@ -273,7 +273,8 @@ def forward_rules(plan):
         return ''
     nets = ', '.join(plan['networks'])
     lan = ', '.join(json.dumps(x) for x in plan['lan'])
-    return (f'iifname {{ {lan} }} oifname "{TUN}" ip daddr {{ {nets} }} '
+    tun = device(plan.get('tun_device', TUN))
+    return (f'iifname {{ {lan} }} oifname "{tun}" ip daddr {{ {nets} }} '
             f'counter accept comment "{OWNER}"\n')
 
 
@@ -298,13 +299,14 @@ class Policy:
 
     def update(self, online, force=False):
         plan = dict(self.plan)
+        tun = device(plan.get('tun_device', TUN))
         plan['networks'] = exclude_networks(plan['networks'], plan['bypass'])
         active = plan['enabled'] and plan['mode'] == 'custom' and bool(plan['networks'])
         if not active and not (RUN / 'policy-owner').exists():
             return
         online = online and active
         signature = (active, online, plan['kill_switch'], tuple(plan['networks']),
-                     tuple(plan['bypass']), tuple(plan['lan']), plan['masquerade'])
+                     tuple(plan['bypass']), tuple(plan['lan']), plan['masquerade'], tun)
         # fw4 reload can remove runtime accept rules; restore them on the next pass.
         rules = nft_json()
         owned = [x['rule'] for x in rules if x.get('rule', {}).get('comment') == OWNER]
@@ -331,15 +333,15 @@ class Policy:
                 if self.plan['bypass']:
                     script += 'ip daddr { ' + ', '.join(self.plan['bypass']) + ' } return\n'
                 if self.plan['kill_switch']:
-                    script += f'ip daddr {{ {nets} }} oifname != "{TUN}" reject\n'
+                    script += f'ip daddr {{ {nets} }} oifname != "{tun}" reject\n'
                 if chain == 'guard_forward':
                     sources = ', '.join(json.dumps(x) for x in plan['lan'])
                     source_match = f'iifname != {{ {sources} }} ' if sources else ''
-                    script += f'ip daddr {{ {nets} }} oifname "{TUN}" {source_match}reject\n'
+                    script += f'ip daddr {{ {nets} }} oifname "{tun}" {source_match}reject\n'
                 script += '}\n'
             if self.plan['masquerade']:
                 script += ('chain nat { type nat hook postrouting priority srcnat; policy accept;\n'
-                           f'oifname "{TUN}" ip daddr {{ {nets} }} masquerade\n}}\n')
+                           f'oifname "{tun}" ip daddr {{ {nets} }} masquerade\n}}\n')
             script += '}\n'
         if script:
             command(['nft', '-f', '-'], data=script)
@@ -349,7 +351,7 @@ class Policy:
         if active:
             for net in plan['networks']:
                 if online:
-                    command(['ip', '-4', 'route', 'add', net, 'dev', TUN, 'table', TABLE])
+                    command(['ip', '-4', 'route', 'add', net, 'dev', tun, 'table', TABLE])
                 elif self.plan['kill_switch']:
                     command(['ip', '-4', 'route', 'add', 'unreachable', net, 'table', TABLE])
             if not conflicts:
@@ -366,15 +368,16 @@ class Policy:
             # Existing WAN flows must be re-evaluated against the new policy.
             tables = command(['nft', '-j', 'list', 'table', 'inet', 'fw4'], check=False)
             if tables.returncode == 0:
-                for entry in json.loads(tables.stdout).get('nftables', []):
-                    name = entry.get('flowtable', {}).get('name')
-                    if name:
-                        command(['nft', 'flush', 'flowtable', 'inet', 'fw4', name])
+                if any('flowtable' in entry for entry in json.loads(tables.stdout).get('nftables', [])):
+                    for net in plan['networks']:
+                        result = command(['conntrack', '-D', '-f', 'ipv4', '-d', net], check=False)
+                        if result.returncode not in (0, 1):
+                            raise ValueError('Unable to reset connection state for the selected VPN networks')
         self.last = signature
 
 
-def online_interface():
-    result = command(['ip', '-j', '-4', 'address', 'show', 'dev', TUN], check=False)
+def online_interface(name=TUN):
+    result = command(['ip', '-j', '-4', 'address', 'show', 'dev', device(name)], check=False)
     if result.returncode:
         return False
     return any(x.get('addr_info') for x in json.loads(result.stdout))
@@ -397,6 +400,7 @@ class Supervisor:
         self.last_output = ''
         self.transient_secrets = []
         self.output_buffer = ''
+        self.child_started_at = 0
         self.sock = None
 
     def log(self, text):
@@ -410,6 +414,9 @@ class Supervisor:
         self.output_buffer += text
         while '\n' in self.output_buffer:
             line, self.output_buffer = self.output_buffer.split('\n', 1)
+            interface = re.search(r'\bInterface Name: (ZJU-Connect[0-9]*)\b', line)
+            if interface:
+                self.plan['tun_device'] = device(interface.group(1))
             self.log(line)
         # Keep prompts without a trailing newline visible without exposing a
         # credential that happened to cross a pipe-read boundary.
@@ -429,7 +436,9 @@ class Supervisor:
 
     def status(self, **extra):
         value = {'running': bool(self.child and self.child.poll() is None),
-                 'manager_pid': os.getpid(), 'interface_ready': online_interface(),
+                 'manager_pid': os.getpid(), 'interface_ready': online_interface(self.plan.get('tun_device', TUN)),
+                 'tun_device': self.plan.get('tun_device', TUN),
+                 'client_started_at': self.child_started_at,
                  'routing_mode': self.plan['mode'], 'version': self.caps['version'],
                  'time': int(time.time()), **extra}
         atomic(RUN / 'status.json', json.dumps(value))
@@ -478,6 +487,7 @@ class Supervisor:
                             self.status(error='Three failed attempts. Start the service to retry.', exhausted=True)
                             break
                         attempts += 1
+                        self.child_started_at = time.time()
                         self.child = subprocess.Popen([BINARY, '--config', str(RUN / 'client.toml')],
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             env=clean_env(), umask=0o077, start_new_session=True)
@@ -511,7 +521,7 @@ class Supervisor:
                         self.child.stdout.close()
                         self.child = None
                         next_start = time.monotonic() + 30
-                    ready = self.child is not None and online_interface()
+                    ready = self.child is not None and online_interface(self.plan.get('tun_device', TUN))
                     healthy_since = (healthy_since or time.monotonic()) if ready else None
                     if healthy_since and time.monotonic() - healthy_since > 300:
                         attempts = 0
@@ -586,8 +596,13 @@ def rpc_call(method, payload):
     main, sections = load_uci()
     cfg, plan = settings(main, sections, require_server=method != 'captcha')
     if method == 'captcha':
+        state = json_file(RUN / 'status.json', {})
+        if not state.get('running') or state.get('interface_ready'):
+            return {'image': ''}
         path = Path(cfg['graph_code_file'] or str(RUN / 'captcha'))
         if not path.is_file() or path.stat().st_size > 2 * 1024 * 1024:
+            return {'image': ''}
+        if path.stat().st_mtime < state.get('client_started_at', 0):
             return {'image': ''}
         data = path.read_bytes()
         mime = ('image/png' if data.startswith(b'\x89PNG\r\n\x1a\n') else
@@ -595,7 +610,9 @@ def rpc_call(method, payload):
                 'image/gif' if data.startswith((b'GIF87a', b'GIF89a')) else '')
         if not mime:
             return {'image': ''}
-        return {'image': 'data:' + mime + ';base64,' + base64.b64encode(data).decode()}
+        age = max(0, int(time.time() - path.stat().st_mtime))
+        return {'image': 'data:' + mime + ';base64,' + base64.b64encode(data).decode(),
+                'expires_in': max(0, 60 - age), 'expired': age >= 60}
     caps = capabilities()
     config = supported_config(cfg, caps)
     if method == 'validate':

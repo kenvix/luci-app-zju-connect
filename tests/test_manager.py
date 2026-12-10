@@ -154,6 +154,7 @@ config forward 'ssh'
             "enabled": True,
             "kill_switch": True,
             "masquerade": True,
+            "tun_device": "ZJU-Connect0",
             "networks": ["10.20.0.0/24"],
             "bypass": ["10.20.0.128/25"],
             "lan": ["br-lan"],
@@ -180,16 +181,84 @@ config forward 'ssh'
                 manager.Policy(plan).update(True)
 
             argv_calls = [argv for argv, _ in calls]
-            self.assertIn(["ip", "-4", "route", "add", "10.20.0.0/25", "dev", "ZJU-Connect", "table", "20220"], argv_calls)
+            self.assertIn(["ip", "-4", "route", "add", "10.20.0.0/25", "dev", "ZJU-Connect0", "table", "20220"], argv_calls)
             self.assertFalse(any("10.20.0.128/25" in argv for argv in argv_calls))
             self.assertIn(["ip", "-4", "rule", "add", "pref", "100", "lookup", "20220"], argv_calls)
             nft_scripts = [data for argv, data in calls if argv == ["nft", "-f", "-"]]
             self.assertEqual(len(nft_scripts), 2)
             self.assertIn("ip daddr { 10.20.0.128/25 } return", nft_scripts[0])
-            self.assertIn('ip daddr { 10.20.0.0/25 } oifname != "ZJU-Connect" reject', nft_scripts[0])
-            self.assertIn('oifname "ZJU-Connect" ip daddr { 10.20.0.0/25 } masquerade', nft_scripts[0])
+            self.assertIn('ip daddr { 10.20.0.0/25 } oifname != "ZJU-Connect0" reject', nft_scripts[0])
+            self.assertIn('ip daddr { 10.20.0.0/25 } oifname "ZJU-Connect0" iifname != { "br-lan" } reject', nft_scripts[0])
+            self.assertIn('oifname "ZJU-Connect0" ip daddr { 10.20.0.0/25 } masquerade', nft_scripts[0])
+            self.assertIn('insert rule inet fw4 forward iifname { "br-lan" } oifname "ZJU-Connect0" ip daddr { 10.20.0.0/25 } counter accept', nft_scripts[1])
             self.assertIn('comment "luci-zju-connect"', nft_scripts[1])
             self.assertTrue((Path(temp_dir) / "forward-managed.nft").read_text(encoding="utf-8"))
+
+    def test_capture_records_upstream_tun_interface_name(self):
+        plan = {"mode": "custom"}
+        supervisor = manager.Supervisor({}, plan, {"installed": True, "flags": []})
+
+        with patch.object(manager, "atomic"):
+            supervisor.capture("Interface Name: ZJU-")
+            self.assertNotIn("tun_device", plan)
+            supervisor.capture("Connect0\n")
+
+        self.assertEqual(plan["tun_device"], "ZJU-Connect0")
+
+    def test_policy_resets_only_selected_network_conntrack_when_fw4_has_flowtable(self):
+        plan = {
+            "mode": "custom",
+            "enabled": True,
+            "kill_switch": True,
+            "masquerade": False,
+            "networks": ["10.40.0.0/16"],
+            "bypass": [],
+            "lan": [],
+        }
+        calls = []
+
+        def fake_command(argv, *, check=True, timeout=15, data=None):
+            calls.append((argv, check))
+            if argv[:5] == ["ip", "-j", "-4", "rule", "show"]:
+                return SimpleNamespace(stdout="[]", stderr="", returncode=0)
+            if argv[:6] == ["ip", "-j", "-4", "route", "show", "table"]:
+                return SimpleNamespace(stdout="[]", stderr="", returncode=0)
+            if argv[:4] == ["nft", "list", "table", "inet"]:
+                return SimpleNamespace(stdout="", stderr="", returncode=1)
+            if argv == ["nft", "-j", "list", "table", "inet", "fw4"]:
+                return SimpleNamespace(
+                    stdout='{"nftables": [{"flowtable": {"name": "wan_ft"}}]}',
+                    stderr="",
+                    returncode=0,
+                )
+            if argv[:5] == ["nft", "-j", "list", "table", "inet"]:
+                return SimpleNamespace(stdout='{"nftables": []}', stderr="", returncode=0)
+            if argv[0] == "conntrack":
+                return SimpleNamespace(stdout="", stderr="", returncode=1)
+            return SimpleNamespace(stdout="", stderr="", returncode=0)
+
+        with contextlib.nullcontext(tempfile.mkdtemp(prefix="zju-manager-test-")) as temp_dir:
+            with patch.object(manager, "RUN", Path(temp_dir)), \
+                    patch.object(manager, "command", side_effect=fake_command), \
+                    patch.object(manager, "nft_json", return_value=[]), \
+                    patch.object(manager.os, "O_NOFOLLOW", 0, create=True):
+                manager.Policy(plan).update(True)
+
+        self.assertEqual(
+            [(argv, check) for argv, check in calls if argv[0] == "conntrack"],
+            [(["conntrack", "-D", "-f", "ipv4", "-d", "10.40.0.0/16"], False)],
+        )
+        self.assertFalse(any(argv[:3] == ["nft", "flush", "flowtable"] for argv, _ in calls))
+        self.assertFalse(any(argv[:2] == ["conntrack", "-F"] for argv, _ in calls))
+
+    def test_online_interface_checks_explicit_tun_name(self):
+        result = SimpleNamespace(stdout='[{"addr_info": [{"local": "10.0.0.2"}]}]', returncode=0)
+        with patch.object(manager, "command", return_value=result) as command:
+            self.assertTrue(manager.online_interface("ZJU-Connect0"))
+
+        command.assert_called_once_with(
+            ["ip", "-j", "-4", "address", "show", "dev", "ZJU-Connect0"], check=False
+        )
 
     def test_empty_lan_list_disables_forwarding_rule(self):
         plan = {"lan": [], "networks": ["10.20.0.0/16"]}

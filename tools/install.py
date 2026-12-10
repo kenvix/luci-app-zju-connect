@@ -29,7 +29,7 @@ def install_archive(archive, target_root=Path('/'), finalize=True):
     if finalize:
         if target_root != Path('/') or os.geteuid() != 0:
             raise ValueError('Run this installer as root on the OpenWrt router')
-        missing = [name for name in ('uci', 'ubus', 'ip', 'nft') if not shutil.which(name)]
+        missing = [name for name in ('uci', 'ubus', 'ip', 'nft', 'conntrack') if not shutil.which(name)]
         if missing:
             raise ValueError('Missing commands: ' + ', '.join(missing))
         if not Path('/sbin/fw4').exists() and not shutil.which('fw4'):
