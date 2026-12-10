@@ -1,0 +1,7 @@
+#!/bin/sh
+chmod 600 /etc/config/zju-connect
+mkdir -p /etc/zju-connect
+chmod 700 /etc/zju-connect
+/etc/init.d/zju-connect enable
+/etc/init.d/zju-connect-policy enable
+exit 0

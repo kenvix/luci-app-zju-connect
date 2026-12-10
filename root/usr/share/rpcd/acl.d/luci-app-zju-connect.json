@@ -1,0 +1,13 @@
+{
+  "luci-app-zju-connect": {
+    "description": "Manage ZJU Connect",
+    "read": {
+      "uci": ["zju-connect"],
+      "ubus": {"zju-connect": ["status", "schema", "logs", "captcha"]}
+    },
+    "write": {
+      "uci": ["zju-connect"],
+      "ubus": {"zju-connect": ["control", "respond", "auth_info", "trust_device", "untrust_device", "validate"]}
+    }
+  }
+}

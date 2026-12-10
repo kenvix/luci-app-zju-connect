@@ -1,0 +1,663 @@
+#!/usr/bin/python3
+"""UCI configuration, supervised authentication and IPv4 policy routing."""
+import base64
+import collections
+import contextlib
+import fcntl
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import selectors
+import shlex
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+SHARE = Path('/usr/share/zju-connect')
+RUN = Path('/var/run/zju-connect')
+BINARY = '/usr/bin/zju-connect'
+TABLE = '20220'
+PREF = '100'
+TUN = 'ZJU-Connect'
+OWNER = 'luci-zju-connect'
+
+
+def command(argv, *, check=True, timeout=15, data=None):
+    result = subprocess.run(argv, input=data, text=True, capture_output=True,
+                            timeout=timeout, env=clean_env())
+    if check and result.returncode:
+        raise ValueError(f'{argv[0]} failed: {result.stderr.strip()[:400]}')
+    return result
+
+
+def clean_env():
+    return {k: v for k, v in os.environ.items() if not k.startswith('ZJU_CONNECT_')}
+
+
+def schema():
+    return json.loads((SHARE / 'options.json').read_text(encoding='utf-8'))
+
+
+def private_dir(path):
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(path, 0o700)
+
+
+def atomic(path, text, mode=0o600):
+    path = Path(path)
+    tmp = path.with_name(path.name + '.new')
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, mode)
+    with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+        stream.write(text)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def load_uci():
+    tokens = shlex.split(command(['uci', '-q', '-n', 'export', 'zju-connect']).stdout,
+                         comments=True)
+    sections, section = [], None
+    pos = 0
+    while pos < len(tokens):
+        token = tokens[pos]
+        if token == 'package':
+            pos += 2
+        elif token == 'config':
+            kind, name = tokens[pos + 1:pos + 3]
+            section = {'.type': kind, '.name': name}
+            sections.append(section)
+            pos += 3
+        elif token in ('option', 'list') and section is not None:
+            key, value = tokens[pos + 1:pos + 3]
+            if token == 'list':
+                section.setdefault(key, []).append(value)
+            else:
+                section[key] = value
+            pos += 3
+        else:
+            raise ValueError('Invalid UCI configuration structure')
+    main = next((s for s in sections if s['.name'] == 'main' and s['.type'] == 'client'), None)
+    if main is None:
+        raise ValueError('Missing client section main')
+    return main, sections
+
+
+def boolean(value):
+    if value in (True, '1', 'true', 'yes', 'on'):
+        return True
+    if value in (False, '0', 'false', 'no', 'off', ''):
+        return False
+    raise ValueError('Invalid boolean value')
+
+
+def items(value):
+    return value if isinstance(value, list) else ([value] if value else [])
+
+
+def network_list(values):
+    networks = []
+    for value in items(values):
+        net = ipaddress.ip_network(value, strict=True)
+        if net.version != 4:
+            raise ValueError('Upstream TUN currently supports IPv4 only')
+        if net.prefixlen == 0 or any(net.overlaps(ipaddress.ip_network(x)) for x in
+                                  ('0.0.0.0/8', '127.0.0.0/8', '169.254.0.0/16', '224.0.0.0/3')):
+            raise ValueError('Default, loopback, link-local and multicast ranges are not allowed')
+        if str(net) not in networks:
+            networks.append(str(net))
+    if len(networks) > 256:
+        raise ValueError('At most 256 networks are supported')
+    return networks
+
+
+def device(value):
+    if not re.fullmatch(r'[A-Za-z0-9_.:-]{1,15}', value):
+        raise ValueError('Invalid Linux device name')
+    return value
+
+
+def endpoint(value):
+    host, sep, port = value.rpartition(':')
+    if not sep or not port.isdecimal() or not 1 <= int(port) <= 65535:
+        raise ValueError('Expected host:port or [IPv6]:port')
+    if not host or any(c.isspace() for c in host):
+        raise ValueError('Endpoint hostname is missing or invalid')
+    return value
+
+
+def settings(main, sections, *, require_server=True):
+    cfg = {}
+    for field in schema()['fields']:
+        name = field['name']
+        value = main.get(name, field.get('default', False if field.get('type') == 'boolean' else ''))
+        if field.get('type') == 'boolean':
+            value = boolean(value)
+        elif field.get('type') == 'integer':
+            if value == '':
+                if 'default' in field:
+                    value = field['default']
+                else:
+                    continue
+            value = int(value)
+            if value < 0 or value > 2147483647:
+                raise ValueError(f'Invalid integer: {name}')
+        elif field.get('type') == 'list':
+            value = items(value)
+        elif not isinstance(value, str) or '\x00' in value:
+            raise ValueError(f'Invalid string: {name}')
+        if field.get('datatype') == 'absolute_path' and value and not value.startswith('/'):
+            raise ValueError(f'{name} must be an absolute path')
+        cfg[name] = value
+    if cfg['protocol'] not in ('atrust', 'easyconnect'):
+        raise ValueError('Invalid protocol')
+    if not 1 <= cfg['server_port'] <= 65535:
+        raise ValueError('Invalid server port')
+    if require_server and not cfg['server_address']:
+        raise ValueError('Configure the VPN server first')
+    if cfg['server_address'] and not re.fullmatch(r'[A-Za-z0-9_.:-]+', cfg['server_address']):
+        raise ValueError('VPN server must be a hostname or IP address without a URL scheme')
+    if cfg['bind_interface']:
+        device(cfg['bind_interface'])
+    if not cfg['graph_code_file']:
+        cfg['graph_code_file'] = str(RUN / 'captcha')
+    for address in cfg.get('mac_addresses', []):
+        if not re.fullmatch(r'(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}', address):
+            raise ValueError('Invalid MAC address')
+    mode = main.get('routing_mode', 'custom')
+    if mode not in ('custom', 'upstream', 'proxy'):
+        raise ValueError('Invalid routing mode')
+    if mode == 'custom':
+        cfg.update(tun_mode=True, tcp_tunnel_mode=False, add_route=False,
+                   disable_zju_config=True, disable_remote_dns=True,
+                   secondary_dns_server='', remote_dns_server='',
+                   dns_hijack=False, fake_ip=False, dns_server_bind='')
+    elif mode == 'proxy':
+        cfg.update(tun_mode=False, add_route=False, dns_hijack=False, fake_ip=False)
+    if cfg['tcp_tunnel_mode'] and cfg['tun_mode']:
+        raise ValueError('TCP tunnel mode and TUN mode cannot both be enabled')
+    if cfg['fake_ip'] and (not cfg['tun_mode'] or not cfg['dns_hijack'] or cfg['protocol'] != 'atrust'):
+        raise ValueError('Fake IP requires aTrust TUN with DNS hijacking')
+    if cfg['dns_hijack'] and not cfg['tun_mode']:
+        raise ValueError('DNS hijacking requires TUN mode')
+    cfg['port_forwarding'], cfg['custom_dns'] = [], []
+    for row in sections:
+        if not boolean(row.get('enabled', '1')):
+            continue
+        if row['.type'] == 'forward':
+            proto = row.get('network_type', 'tcp')
+            if proto not in ('tcp', 'udp'):
+                raise ValueError('Invalid port forwarding protocol')
+            cfg['port_forwarding'].append(dict(network_type=proto,
+                bind_address=endpoint(row.get('bind_address', '')),
+                remote_address=endpoint(row.get('remote_address', ''))))
+        elif row['.type'] == 'dns':
+            host = row.get('host_name', '')
+            if not re.fullmatch(r'[A-Za-z0-9_.-]+', host):
+                raise ValueError('Invalid static DNS hostname')
+            cfg['custom_dns'].append(dict(host_name=host, ip=str(ipaddress.ip_address(row.get('ip', '')))))
+    plan = {'mode': mode, 'enabled': boolean(main.get('enabled', '0')),
+            'kill_switch': boolean(main.get('kill_switch', '1')),
+            'masquerade': boolean(main.get('masquerade', '1')),
+            'networks': network_list(main.get('networks', [])),
+            'bypass': network_list(main.get('bypass_networks', [])),
+            'lan': [device(x) for x in items(main.get('lan_devices', []))]}
+    return cfg, plan
+
+
+def toml(config):
+    def value(v):
+        if isinstance(v, bool):
+            return 'true' if v else 'false'
+        if isinstance(v, int):
+            return str(v)
+        if isinstance(v, list):
+            return '[' + ', '.join(value(x) for x in v) + ']'
+        if isinstance(v, dict):
+            return '{' + ', '.join(k + ' = ' + value(x) for k, x in v.items()) + '}'
+        return json.dumps(v, ensure_ascii=False)
+    return '\n'.join(k + ' = ' + value(v) for k, v in config.items()) + '\n'
+
+
+def capabilities():
+    if not Path(BINARY).is_file():
+        return {'installed': False, 'version': '', 'flags': []}
+    stat = Path(BINARY).stat()
+    identity = [stat.st_mtime_ns, stat.st_size, stat.st_ino]
+    cached = json_file(RUN / 'capabilities.json', {})
+    if cached.get('identity') == identity:
+        return cached['capabilities']
+    result = command([BINARY, '--help'], check=False)
+    help_text = result.stdout + result.stderr
+    flags = sorted(set(re.findall(r'--?([a-z][a-z0-9-]+)', help_text)))
+    version = command([BINARY, '--version'], check=False).stdout.strip()[:200]
+    result = {'installed': True, 'version': version, 'flags': flags}
+    private_dir(RUN)
+    atomic(RUN / 'capabilities.json', json.dumps({'identity': identity, 'capabilities': result}))
+    return result
+
+
+def supported_config(cfg, caps):
+    if not caps['installed']:
+        raise ValueError('Install the official zju-connect binary at /usr/bin/zju-connect')
+    result = {}
+    for key, value in cfg.items():
+        flag = {'server_address': 'server', 'server_port': 'port',
+                'port_forwarding': 'tcp-port-forwarding', 'custom_dns': 'custom-dns'}.get(key, key.replace('_', '-'))
+        if flag in caps['flags'] or (key == 'mac_addresses' and 'session-refresh-interval' in caps['flags']):
+            result[key] = value
+        elif value not in ('', False, [], 0):
+            raise ValueError(f'Installed binary does not support {key}')
+    return result
+
+
+def redact(text, cfg):
+    secrets = [str(cfg.get(f['name'], '')) for f in schema()['fields'] if f.get('secret')]
+    for value in sorted((x for x in secrets if x), key=len, reverse=True):
+        text = text.replace(value, '[redacted]')
+    text = re.sub(r'(?i)((?:password|passwd|token|sid|signkey|sign_key|authorization|cookie)\s*[:=]\s*)[^\s,;]+',
+                  r'\1[redacted]', text)
+    return text
+
+
+def nft_json():
+    result = command(['nft', '-j', 'list', 'chain', 'inet', 'fw4', 'forward'], check=False)
+    return json.loads(result.stdout).get('nftables', []) if result.returncode == 0 else []
+
+
+def forward_rules(plan):
+    if not plan['lan'] or not plan['networks']:
+        return ''
+    nets = ', '.join(plan['networks'])
+    lan = ', '.join(json.dumps(x) for x in plan['lan'])
+    return (f'iifname {{ {lan} }} oifname "{TUN}" ip daddr {{ {nets} }} '
+            f'counter accept comment "{OWNER}"\n')
+
+
+def exclude_networks(networks, bypass):
+    result = [ipaddress.ip_network(x) for x in networks]
+    for exception in map(ipaddress.ip_network, bypass):
+        updated = []
+        for net in result:
+            if net.subnet_of(exception):
+                continue
+            updated.extend(net.address_exclude(exception) if exception.subnet_of(net) else [net])
+        result = updated
+        if len(result) > 4096:
+            raise ValueError('Too many route fragments after applying direct exceptions')
+    return [str(x) for x in ipaddress.collapse_addresses(result)]
+
+
+class Policy:
+    def __init__(self, plan):
+        self.plan = plan
+        self.last = None
+
+    def update(self, online, force=False):
+        plan = dict(self.plan)
+        plan['networks'] = exclude_networks(plan['networks'], plan['bypass'])
+        active = plan['enabled'] and plan['mode'] == 'custom' and bool(plan['networks'])
+        if not active and not (RUN / 'policy-owner').exists():
+            return
+        online = online and active
+        signature = (active, online, plan['kill_switch'], tuple(plan['networks']),
+                     tuple(plan['bypass']), tuple(plan['lan']), plan['masquerade'])
+        # fw4 reload can remove runtime accept rules; restore them on the next pass.
+        rules = nft_json()
+        owned = [x['rule'] for x in rules if x.get('rule', {}).get('comment') == OWNER]
+        nft_exists = command(['nft', 'list', 'table', 'inet', 'zju_connect'], check=False).returncode == 0
+        if self.last == signature and (bool(owned) == bool(online and self.plan['lan'])) and (nft_exists == active) and not force:
+            return
+        private_dir(RUN)
+        owner = RUN / 'policy-owner'
+        existing = command(['ip', '-j', '-4', 'rule', 'show']).stdout
+        conflicts = [x for x in json.loads(existing) if x.get('priority') == int(PREF)]
+        routes = command(['ip', '-j', '-4', 'route', 'show', 'table', TABLE], check=False).stdout
+        if not owner.exists() and (conflicts or (routes.strip() and json.loads(routes)) or nft_exists):
+            raise ValueError(f'Routing table {TABLE} or rule priority {PREF} is already in use')
+        if any(str(x.get('table')) != TABLE for x in conflicts):
+            raise ValueError(f'Rule priority {PREF} belongs to another service')
+        atomic(owner, OWNER)
+        # Apply NAT and leak protection as one nft transaction.
+        script = 'delete table inet zju_connect\n' if nft_exists else ''
+        if active:
+            nets = ', '.join(plan['networks'])
+            script += 'table inet zju_connect {\n'
+            for chain, hook in [('guard_forward', 'forward'), ('guard_output', 'output')]:
+                script += f'chain {chain} {{ type filter hook {hook} priority -10; policy accept;\n'
+                if self.plan['bypass']:
+                    script += 'ip daddr { ' + ', '.join(self.plan['bypass']) + ' } return\n'
+                if self.plan['kill_switch']:
+                    script += f'ip daddr {{ {nets} }} oifname != "{TUN}" reject\n'
+                if chain == 'guard_forward':
+                    sources = ', '.join(json.dumps(x) for x in plan['lan'])
+                    source_match = f'iifname != {{ {sources} }} ' if sources else ''
+                    script += f'ip daddr {{ {nets} }} oifname "{TUN}" {source_match}reject\n'
+                script += '}\n'
+            if self.plan['masquerade']:
+                script += ('chain nat { type nat hook postrouting priority srcnat; policy accept;\n'
+                           f'oifname "{TUN}" ip daddr {{ {nets} }} masquerade\n}}\n')
+            script += '}\n'
+        if script:
+            command(['nft', '-f', '-'], data=script)
+        # Install guards before rebuilding routes, including during startup.
+        # This table is exclusively owned by this application.
+        command(['ip', '-4', 'route', 'flush', 'table', TABLE], check=False)
+        if active:
+            for net in plan['networks']:
+                if online:
+                    command(['ip', '-4', 'route', 'add', net, 'dev', TUN, 'table', TABLE])
+                elif self.plan['kill_switch']:
+                    command(['ip', '-4', 'route', 'add', 'unreachable', net, 'table', TABLE])
+            if not conflicts:
+                command(['ip', '-4', 'rule', 'add', 'pref', PREF, 'lookup', TABLE])
+        elif conflicts:
+            command(['ip', '-4', 'rule', 'del', 'pref', PREF, 'lookup', TABLE])
+        text = forward_rules(plan) if online else ''
+        atomic(RUN / 'forward-managed.nft', text)
+        commands = ''.join(f'delete rule inet fw4 forward handle {x["handle"]}\n' for x in owned)
+        commands += ''.join('insert rule inet fw4 forward ' + line + '\n' for line in text.splitlines())
+        if commands:
+            command(['nft', '-f', '-'], data=commands)
+        if active and self.last is None:
+            # Existing WAN flows must be re-evaluated against the new policy.
+            tables = command(['nft', '-j', 'list', 'table', 'inet', 'fw4'], check=False)
+            if tables.returncode == 0:
+                for entry in json.loads(tables.stdout).get('nftables', []):
+                    name = entry.get('flowtable', {}).get('name')
+                    if name:
+                        command(['nft', 'flush', 'flowtable', 'inet', 'fw4', name])
+        self.last = signature
+
+
+def online_interface():
+    result = command(['ip', '-j', '-4', 'address', 'show', 'dev', TUN], check=False)
+    if result.returncode:
+        return False
+    return any(x.get('addr_info') for x in json.loads(result.stdout))
+
+
+def json_file(path, default):
+    try:
+        return json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return default
+
+
+class Supervisor:
+    def __init__(self, cfg, plan, caps):
+        self.cfg, self.plan, self.caps = cfg, plan, caps
+        self.policy = Policy(plan)
+        self.child = None
+        self.stop = False
+        self.lines = collections.deque(maxlen=300)
+        self.last_output = ''
+        self.transient_secrets = []
+        self.output_buffer = ''
+        self.sock = None
+
+    def log(self, text):
+        text = redact(text, self.cfg)
+        for secret in self.transient_secrets:
+            text = text.replace(secret, '[redacted]')
+        self.lines.append(text[-4096:])
+        atomic(RUN / 'logs.json', json.dumps(list(self.lines), ensure_ascii=False))
+
+    def capture(self, text):
+        self.output_buffer += text
+        while '\n' in self.output_buffer:
+            line, self.output_buffer = self.output_buffer.split('\n', 1)
+            self.log(line)
+        # Keep prompts without a trailing newline visible without exposing a
+        # credential that happened to cross a pipe-read boundary.
+        pending = redact(self.output_buffer, self.cfg)
+        secrets = [str(self.cfg.get(f['name'], '')) for f in schema()['fields'] if f.get('secret')]
+        for secret in secrets + self.transient_secrets:
+            if not secret:
+                continue
+            pending = pending.replace(secret, '[redacted]')
+            for length in range(min(len(secret) - 1, len(pending)), 0, -1):
+                if pending.endswith(secret[:length]):
+                    pending = pending[:-length] + '[redacted]'
+                    break
+        atomic(RUN / 'logs.json', json.dumps([*self.lines, pending[-4096:]], ensure_ascii=False))
+        if len(self.output_buffer) > 65536:
+            self.output_buffer = self.output_buffer[-32768:]
+
+    def status(self, **extra):
+        value = {'running': bool(self.child and self.child.poll() is None),
+                 'manager_pid': os.getpid(), 'interface_ready': online_interface(),
+                 'routing_mode': self.plan['mode'], 'version': self.caps['version'],
+                 'time': int(time.time()), **extra}
+        atomic(RUN / 'status.json', json.dumps(value))
+
+    def respond(self, payload):
+        value = payload.get('value', '')
+        if not isinstance(value, str) or not value or len(value) > 4096 or any(c in value for c in '\r\n\x00'):
+            raise ValueError('Enter one authentication response without line breaks')
+        if not self.child or self.child.poll() is not None:
+            raise ValueError('No active authentication process')
+        self.transient_secrets.append(value)
+        self.child.stdin.write((value + '\n').encode())
+        self.child.stdin.flush()
+        return {'ok': True}
+
+    def run(self):
+        signal.signal(signal.SIGTERM, lambda *_: setattr(self, 'stop', True))
+        signal.signal(signal.SIGINT, lambda *_: setattr(self, 'stop', True))
+        config = supported_config(self.cfg, self.caps)
+        self.policy.update(False)
+        # Resolve the public gateway with the existing system resolver, then
+        # exempt it from this application's policy table and leak guard.
+        if self.plan['mode'] == 'custom':
+            for addr in socket.getaddrinfo(self.cfg['server_address'], self.cfg['server_port'], socket.AF_INET):
+                net = addr[4][0] + '/32'
+                if net not in self.plan['bypass']:
+                    self.plan['bypass'].append(net)
+        atomic(RUN / 'client.toml', toml(config))
+        self.policy.update(False)
+        self.sock = socket.socket(socket.AF_UNIX)
+        socket_path = RUN / 'control.sock'
+        if socket_path.exists():
+            # Preserve stale sockets under a unique name rather than deleting files.
+            socket_path.rename(RUN / ('control.stale.' + str(time.time_ns())))
+        self.sock.bind(str(socket_path))
+        self.sock.listen(2)
+        self.sock.setblocking(False)
+        os.chmod(socket_path, 0o600)
+        attempts, next_start, healthy_since = 0, 0, None
+        with selectors.DefaultSelector() as selector:
+            selector.register(self.sock, selectors.EVENT_READ, 'socket')
+            try:
+                while not self.stop:
+                    if self.child is None and time.monotonic() >= next_start:
+                        if attempts >= 3:
+                            self.status(error='Three failed attempts. Start the service to retry.', exhausted=True)
+                            break
+                        attempts += 1
+                        self.child = subprocess.Popen([BINARY, '--config', str(RUN / 'client.toml')],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            env=clean_env(), umask=0o077, start_new_session=True)
+                        os.set_blocking(self.child.stdout.fileno(), False)
+                        selector.register(self.child.stdout, selectors.EVENT_READ, 'output')
+                        self.log('Started VPN client (attempt %d)' % attempts)
+                    for key, _ in selector.select(1):
+                        if key.data == 'socket':
+                            connection, _ = self.sock.accept()
+                            with connection:
+                                connection.settimeout(1)
+                                try:
+                                    raw = connection.recv(16384)
+                                    reply = self.respond(json.loads(raw))
+                                except (ValueError, OSError) as exc:
+                                    reply = {'error': str(exc)}
+                                connection.sendall(json.dumps(reply).encode())
+                        else:
+                            data = os.read(key.fileobj.fileno(), 8192)
+                            if data:
+                                self.last_output = data.decode('utf-8', errors='replace')
+                                self.capture(self.last_output)
+                            else:
+                                selector.unregister(key.fileobj)
+                    if self.child is not None and self.child.poll() is not None:
+                        code = self.child.returncode
+                        self.log('VPN client exited with status %d' % code)
+                        with contextlib.suppress(KeyError):
+                            selector.unregister(self.child.stdout)
+                        self.child.stdin.close()
+                        self.child.stdout.close()
+                        self.child = None
+                        next_start = time.monotonic() + 30
+                    ready = self.child is not None and online_interface()
+                    healthy_since = (healthy_since or time.monotonic()) if ready else None
+                    if healthy_since and time.monotonic() - healthy_since > 300:
+                        attempts = 0
+                    self.policy.update(ready)
+                    self.status(retry_count=attempts)
+            finally:
+                if self.child is not None and self.child.poll() is None:
+                    os.killpg(self.child.pid, signal.SIGTERM)
+                    try:
+                        self.child.wait(timeout=8)
+                    except subprocess.TimeoutExpired:
+                        os.killpg(self.child.pid, signal.SIGKILL)
+                        self.child.wait(timeout=3)
+                # Honor a newly disabled or edited configuration during reload.
+                try:
+                    current, sections = load_uci()
+                    _, current_plan = settings(current, sections, require_server=False)
+                    Policy(current_plan).update(False, force=True)
+                except (ValueError, OSError, subprocess.SubprocessError):
+                    self.policy.update(False, force=True)
+                self.status(stopped=True)
+                self.sock.close()
+
+
+def rpc_methods():
+    return {name: args for name, args in [
+        ('schema', {}), ('status', {}), ('logs', {}), ('captcha', {}),
+        ('control', {'action': ''}), ('respond', {'value': ''}),
+        ('validate', {}), ('auth_info', {}), ('trust_device', {}), ('untrust_device', {})]}
+
+
+def rpc_call(method, payload):
+    if method not in rpc_methods():
+        raise ValueError('Unknown method')
+    if method == 'schema':
+        return schema()
+    if method == 'status':
+        status = json_file(RUN / 'status.json', {})
+        manager_pid = status.get('manager_pid')
+        alive = False
+        if isinstance(manager_pid, int):
+            try:
+                os.kill(manager_pid, 0)
+                alive = time.time() - status.get('time', 0) < 10
+            except OSError:
+                pass
+        if not alive:
+            status.update(running=False, interface_ready=False)
+        return {**status, 'capabilities': capabilities(),
+                'client_enabled': boolean(load_uci()[0].get('enabled', '0')),
+                'boot_enabled': command(['/etc/init.d/zju-connect', 'enabled'], check=False).returncode == 0}
+    if method == 'logs':
+        return {'lines': json_file(RUN / 'logs.json', [])}
+    if method == 'control':
+        action = payload.get('action')
+        if action not in ('start', 'stop', 'restart', 'enable', 'disable'):
+            raise ValueError('Invalid service action')
+        if action in ('start', 'restart'):
+            main_cfg, rows = load_uci()
+            cfg, plan = settings(main_cfg, rows)
+            if not plan['enabled']:
+                raise ValueError('Enable client and Save & Apply before connecting')
+            supported_config(cfg, capabilities())
+        command(['/etc/init.d/zju-connect', action], timeout=25)
+        return {'ok': True}
+    if method == 'respond':
+        with socket.socket(socket.AF_UNIX) as connection:
+            connection.settimeout(3)
+            connection.connect(str(RUN / 'control.sock'))
+            connection.sendall(json.dumps(payload).encode())
+            return json.loads(connection.recv(16384))
+    main, sections = load_uci()
+    cfg, plan = settings(main, sections, require_server=method != 'captcha')
+    if method == 'captcha':
+        path = Path(cfg['graph_code_file'] or str(RUN / 'captcha'))
+        if not path.is_file() or path.stat().st_size > 2 * 1024 * 1024:
+            return {'image': ''}
+        data = path.read_bytes()
+        mime = ('image/png' if data.startswith(b'\x89PNG\r\n\x1a\n') else
+                'image/jpeg' if data.startswith(b'\xff\xd8\xff') else
+                'image/gif' if data.startswith((b'GIF87a', b'GIF89a')) else '')
+        if not mime:
+            return {'image': ''}
+        return {'image': 'data:' + mime + ';base64,' + base64.b64encode(data).decode()}
+    caps = capabilities()
+    config = supported_config(cfg, caps)
+    if method == 'validate':
+        return {'ok': True, 'networks': plan['networks'], 'effective': {
+            k: config.get(k) for k in ('tun_mode', 'add_route', 'disable_remote_dns', 'dns_hijack', 'fake_ip')},
+            'ipv4_only': True}
+    flag = {'auth_info': 'auth-info', 'trust_device': 'trust-device', 'untrust_device': 'untrust-device'}[method]
+    if flag not in caps['flags']:
+        raise ValueError('This action is not supported by the installed upstream version')
+    private_dir(RUN)
+    atomic(RUN / 'action.toml', toml(config))
+    result = command([BINARY, '--config', str(RUN / 'action.toml'), '--' + flag], check=False, timeout=20, data='')
+    return {'ok': result.returncode == 0,
+            'output': redact((result.stdout + result.stderr)[-20000:], cfg)}
+
+
+def main():
+    os.umask(0o077)
+    if len(sys.argv) > 2 and sys.argv[1:3] == ['rpc', 'list']:
+        print(json.dumps(rpc_methods()))
+        return
+    if len(sys.argv) > 3 and sys.argv[1:3] == ['rpc', 'call']:
+        try:
+            payload = json.loads(sys.stdin.read(16384) or '{}')
+            if not isinstance(payload, dict):
+                raise ValueError('Expected an object')
+            result = rpc_call(sys.argv[3], payload)
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            result = {'error': str(exc)}
+        print(json.dumps(result, ensure_ascii=False))
+        return
+    action = sys.argv[1] if len(sys.argv) > 1 else ''
+    if action not in ('run', 'reconcile'):
+        raise ValueError('Usage: zju-connect-manager run|reconcile|rpc list|rpc call METHOD')
+    private_dir(RUN)
+    # Serializes policy mutations and prevents duplicate client processes.
+    with (RUN / 'manager.lock').open('a') as lock:
+        deadline = time.monotonic() + 20
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if action == 'reconcile':
+                    return
+                if time.monotonic() >= deadline:
+                    raise ValueError('A ZJU Connect manager is already running')
+                time.sleep(0.2)
+        main_cfg, sections = load_uci()
+        cfg, plan = settings(main_cfg, sections, require_server=action == 'run')
+        if action == 'reconcile':
+            Policy(plan).update(False, force=True)
+        elif plan['enabled']:
+            Policy(plan).update(False)
+            Supervisor(cfg, plan, capabilities()).run()
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        private_dir(RUN)
+        atomic(RUN / 'status.json', json.dumps({'running': False, 'error': str(exc), 'time': int(time.time())}))
+        print(str(exc), file=sys.stderr)
+        sys.exit(1)

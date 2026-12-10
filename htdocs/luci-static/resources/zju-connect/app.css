@@ -1,0 +1,49 @@
+.zc-app{--zc-ink:#142536;--zc-muted:#667785;--zc-line:#e1e7eb;--zc-accent:#087f8c;max-width:1180px;margin:12px auto 40px;color:var(--zc-ink);font-family:system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;font-size:14px;line-height:1.6}
+.zc-app *{box-sizing:border-box}
+.zc-heading{display:flex;align-items:center;justify-content:space-between;gap:24px;margin:0 0 22px}
+.zc-heading h2{font-size:27px!important;font-weight:650;letter-spacing:-.5px;line-height:1.3;margin:0 0 6px!important;color:var(--zc-ink)}
+.zc-heading p{margin:0;color:var(--zc-muted);font-size:13px}
+.zc-heading-label{display:block;font-size:11px;font-weight:650;letter-spacing:1.6px;color:var(--zc-accent);margin-bottom:5px}
+.zc-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.zc-app button.btn{float:none!important;min-height:35px;margin:0!important;padding:7px 15px;border-radius:5px;border:1px solid var(--zc-line);box-shadow:none;text-transform:none;letter-spacing:0;font-size:13px;font-weight:550;background:#fff;color:var(--zc-ink);line-height:1.4;cursor:pointer}
+.zc-app button.btn:hover{border-color:#9caeb8;background:#f5f8fa}
+.zc-app button.zc-primary{background:var(--zc-accent);border-color:var(--zc-accent);color:#fff}
+.zc-app button.zc-primary:hover{background:#066c77;color:#fff}
+.zc-app button.btn:disabled{opacity:.5;cursor:default}
+.zc-status{display:grid;grid-template-columns:1fr 1fr 1fr;background:#fff;border:1px solid var(--zc-line);border-radius:7px;margin-bottom:24px;padding:18px 24px}
+.zc-status-item{padding:0 24px;border-left:1px solid var(--zc-line)}
+.zc-status-item:first-child{padding-left:0;border-left:0}
+.zc-status-label{display:block;color:var(--zc-muted);font-size:12px;margin-bottom:5px}
+.zc-status-value{font-weight:600;font-size:14px;display:flex;align-items:center;gap:8px}
+.zc-dot{height:7px;width:7px;border-radius:50%;background:#9aa9b3;display:inline-block}
+.zc-dot.is-online{background:#139675}
+.zc-error{border-left:3px solid #c35638;background:#fff5f0;color:#8f3421;padding:10px 14px;margin:0 0 18px;border-radius:0 4px 4px 0}
+.zc-config{background:#fff;border:1px solid var(--zc-line);border-radius:7px;overflow:hidden}
+.zc-config>.cbi-map>h2,.zc-config>.cbi-map>.cbi-map-descr{display:none}
+.zc-app .cbi-section{border:0!important;box-shadow:none!important;margin:0!important;padding:0 24px 24px;background:transparent!important}
+.zc-app .cbi-section-node{padding:0!important;border:0!important;box-shadow:none!important}
+.zc-app .cbi-tabmenu{display:flex;flex-wrap:wrap;gap:0;margin:0 -24px 24px!important;padding:0 16px!important;background:#f8fafb;border-bottom:1px solid var(--zc-line);border-radius:0;list-style:none}
+.zc-app .cbi-tabmenu li{display:block;margin:0!important;border:0!important;background:transparent!important;padding:0!important}
+.zc-app .cbi-tabmenu li a{display:block;padding:15px 13px!important;font-size:13px;color:var(--zc-muted);border-bottom:2px solid transparent;text-decoration:none}
+.zc-app .cbi-tabmenu li.cbi-tab a{color:var(--zc-accent);border-bottom-color:var(--zc-accent);font-weight:650;background:transparent}
+.zc-app .cbi-value{padding:12px 0!important;border:0!important}
+.zc-app .cbi-value-title{font-size:13px;font-weight:550;color:#344b5b;padding-top:7px;line-height:1.6}
+.zc-app .cbi-value-description{color:var(--zc-muted);font-size:12px;line-height:1.6;margin-top:6px;max-width:650px}
+.zc-app input[type=text],.zc-app input[type=password],.zc-app input[type=number],.zc-app select,.zc-app .cbi-dropdown{border:1px solid #d4dee5;border-radius:4px;box-shadow:none;min-height:35px;background:#fff}
+.zc-app .cbi-value-field>input[type=text],.zc-app .cbi-value-field>input[type=password],.zc-app .cbi-value-field>select{width:360px;max-width:100%}
+.zc-app input:focus,.zc-app select:focus{border-color:var(--zc-accent);outline:2px solid #087f8c18;outline-offset:1px}
+.zc-app .cbi-section-table{margin-top:12px}
+.zc-app .cbi-section-table th{font-size:12px;color:var(--zc-muted);font-weight:550}
+.zc-app details{border:1px solid var(--zc-line);border-radius:6px;margin-top:18px;background:#fff}
+.zc-app summary{padding:13px 18px;cursor:pointer;font-weight:600;font-size:13px;user-select:none}
+.zc-app details[open] summary{border-bottom:1px solid var(--zc-line);margin-bottom:14px}
+.zc-detail-body{padding:0 18px 18px}
+.zc-app .zc-note{font-size:12px;color:var(--zc-muted);line-height:1.7;margin:0 0 14px}
+.zc-auth-row{display:flex;gap:8px;margin-top:12px;align-items:center;flex-wrap:wrap}
+.zc-auth-row input{flex:1;min-width:180px;padding:8px 10px}
+.zc-captcha{display:block;max-width:100%;border-radius:4px;cursor:crosshair}
+.zc-log{display:block;width:100%;height:230px;resize:vertical;background:#f6f8fa!important;color:#344b5b!important;border:1px solid var(--zc-line)!important;border-radius:4px;font:12px/1.7 ui-monospace,Consolas,monospace;padding:12px;box-shadow:none}
+.zc-output{white-space:pre-wrap;word-break:break-word;max-height:300px;overflow:auto;font:12px/1.7 ui-monospace,Consolas,monospace;margin:14px 0 0;padding:12px;background:#f6f8fa;border:1px solid var(--zc-line);border-radius:4px}
+.zc-output:empty{display:none}
+.zc-footer{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap;font-size:11px;color:var(--zc-muted);margin-top:12px}
+@media(max-width:700px){.zc-app{margin:0 0 24px}.zc-heading{align-items:flex-start;flex-direction:column;gap:14px}.zc-heading h2{font-size:24px!important}.zc-status{padding:14px;gap:16px;grid-template-columns:1fr}.zc-status-item{border:0;padding:0;display:flex;align-items:center;justify-content:space-between}.zc-status-label{margin:0}.zc-app .cbi-section{padding:0 16px 18px}.zc-app .cbi-tabmenu{margin:0 -16px 16px!important;padding:0 6px!important}.zc-app .cbi-tabmenu li a{padding:12px 10px!important}.zc-app .cbi-value-title{float:none!important;width:auto!important;text-align:left!important;display:block;padding:0 0 6px}.zc-app .cbi-value-field{margin-left:0!important;width:100%}.zc-app input[type=text],.zc-app input[type=password],.zc-app select,.zc-app .cbi-dropdown{max-width:100%;width:100%}.zc-app .cbi-value{padding:10px 0!important}.zc-auth-row button{flex:1}.zc-heading .zc-actions{width:100%}.zc-heading .zc-actions button{flex:1}}
