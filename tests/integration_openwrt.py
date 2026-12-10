@@ -44,6 +44,7 @@ def load_manager():
 def run_supervisor(manager, cfg, plan, caps, run_dir, binary):
     manager.RUN = Path(run_dir)
     manager.BINARY = binary
+    manager.load_uci = lambda: ({"enabled": "0", "routing_mode": "custom"}, [])
     manager.Supervisor(cfg, plan, caps).run()
 
 
@@ -313,6 +314,73 @@ while True:
             self.manager.RUN, self.manager.BINARY = old_run, old_binary
             if command(["ip", "link", "show", "dev", "ZJU-Connect"], check=False).returncode == 0:
                 command(["ip", "link", "delete", "dev", "ZJU-Connect"], check=False)
+
+    def test_supervisor_stops_after_configured_retry_limit(self):
+        caps = self.manager.capabilities()
+        cfg, plan = self.manager.settings(
+            {
+                "server_address": "127.0.0.1",
+                "routing_mode": "upstream",
+                "enabled": "0",
+                "retry_interval": "1",
+                "max_failures": "2",
+                "failure_reset_after": "0",
+            },
+            [],
+            require_server=True,
+        )
+        run_dir = Path(tempfile.mkdtemp(prefix="zju-supervisor-retry-integration-"))
+        fake_binary = run_dir / "fake-zju-connect"
+        launch_file = run_dir / "launches.txt"
+        fake_source = f'''#!{sys.executable}
+from pathlib import Path
+
+with Path({str(launch_file)!r}).open("a", encoding="utf-8") as stream:
+    stream.write("launch\\n")
+raise SystemExit(1)
+'''
+        fake_binary.write_text(fake_source, encoding="utf-8")
+        fake_binary.chmod(0o755)
+
+        old_run, old_binary = self.manager.RUN, self.manager.BINARY
+        self.manager.RUN = run_dir
+        self.manager.BINARY = str(fake_binary)
+        context = multiprocessing.get_context("fork")
+        process = context.Process(
+            target=run_supervisor,
+            args=(self.manager, cfg, plan, caps, str(run_dir), str(fake_binary)),
+        )
+        try:
+            process.start()
+            status_path = run_dir / "status.json"
+            exhausted = wait_for(
+                lambda: status_path.is_file()
+                and json.loads(status_path.read_text(encoding="utf-8")).get("exhausted") is True,
+                timeout=15,
+            )
+            self.assertTrue(exhausted, "Supervisor did not report the configured retry limit")
+            process.join(timeout=5)
+            self.assertFalse(process.is_alive(), "Supervisor did not stop after reaching the retry limit")
+            self.assertEqual(process.exitcode, 0)
+
+            launches = launch_file.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(launches), 2)
+            final_status = json.loads(status_path.read_text(encoding="utf-8"))
+            self.assertEqual(final_status.get("retry_count"), 2)
+            self.assertTrue(final_status.get("exhausted"))
+            self.assertFalse(final_status.get("running"))
+            self.assertEqual(
+                final_status.get("error"),
+                "Automatic retry limit reached. Start the service to retry.",
+            )
+        finally:
+            if process.pid is not None and process.is_alive():
+                os.kill(process.pid, signal.SIGTERM)
+                process.join(timeout=15)
+            if process.pid is not None and process.is_alive():
+                os.kill(process.pid, signal.SIGKILL)
+                process.join(timeout=3)
+            self.manager.RUN, self.manager.BINARY = old_run, old_binary
 
 
 if __name__ == "__main__":

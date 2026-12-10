@@ -1,0 +1,24 @@
+#!/bin/sh
+[ -n "$IPKG_INSTROOT" ] && exit 0
+[ "$IPKG_NO_SCRIPT" = 1 ] && exit 0
+umask 077
+mkdir -p /etc/zju-connect
+chmod 700 /etc/zju-connect
+chmod 600 /etc/config/zju-connect
+
+trash="/root/.local/share/Trash/files/luci-zju-cache-$(date +%s)-$$"
+for cache in /tmp/luci-indexcache.* /tmp/luci-modulecache; do
+	[ -e "$cache" ] || [ -L "$cache" ] || continue
+	mkdir -p "$trash"
+	mv "$cache" "$trash/"
+done
+
+/etc/init.d/zju-connect-policy enable
+/etc/init.d/zju-connect enable
+if [ "$(uci -q get zju-connect.main.enabled)" = 1 ]; then
+	/etc/init.d/zju-connect restart
+else
+	/etc/init.d/zju-connect start
+fi
+/etc/init.d/rpcd reload
+exit 0

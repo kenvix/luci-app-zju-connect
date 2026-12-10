@@ -28,6 +28,65 @@ manager.SHARE = ROOT / "root" / "usr" / "share" / "zju-connect"
 
 
 class ManagerTests(unittest.TestCase):
+    def test_retry_settings_defaults_custom_values_and_upstream_toml(self):
+        main = {"server_address": "vpn.example.edu", "routing_mode": "upstream"}
+        cfg, plan = manager.settings(main, [], require_server=True)
+
+        self.assertEqual(
+            {name: plan[name] for name in ("retry_interval", "max_failures", "failure_reset_after")},
+            {"retry_interval": 30, "max_failures": 3, "failure_reset_after": 300},
+        )
+
+        custom_main = {
+            **main,
+            "retry_interval": "1",
+            "max_failures": "0",
+            "failure_reset_after": "0",
+        }
+        custom_cfg, custom_plan = manager.settings(custom_main, [], require_server=True)
+        self.assertEqual(
+            {name: custom_plan[name] for name in ("retry_interval", "max_failures", "failure_reset_after")},
+            {"retry_interval": 1, "max_failures": 0, "failure_reset_after": 0},
+        )
+
+        retry_names = ("retry_interval", "max_failures", "failure_reset_after")
+        for upstream_cfg in (cfg, custom_cfg):
+            upstream_toml = manager.toml(upstream_cfg)
+            for name in retry_names:
+                self.assertNotIn(name, upstream_cfg)
+                self.assertNotIn(name, upstream_toml)
+
+    def test_retry_settings_accept_inclusive_boundaries(self):
+        main = {"server_address": "vpn.example.edu", "routing_mode": "upstream"}
+        cases = (
+            ({"retry_interval": "1", "max_failures": "0", "failure_reset_after": "0"},
+             {"retry_interval": 1, "max_failures": 0, "failure_reset_after": 0}),
+            ({"retry_interval": "3600", "max_failures": "1000", "failure_reset_after": "86400"},
+             {"retry_interval": 3600, "max_failures": 1000, "failure_reset_after": 86400}),
+        )
+        for overrides, expected in cases:
+            with self.subTest(overrides=overrides):
+                _, plan = manager.settings({**main, **overrides}, [], require_server=True)
+                self.assertEqual(
+                    {name: plan[name] for name in expected},
+                    expected,
+                )
+
+    def test_retry_settings_reject_values_outside_boundaries(self):
+        main = {"server_address": "vpn.example.edu", "routing_mode": "upstream"}
+        invalid_values = (
+            ("retry_interval", "0"),
+            ("retry_interval", "3601"),
+            ("retry_interval", "1.5"),
+            ("max_failures", "-1"),
+            ("max_failures", "1001"),
+            ("failure_reset_after", "-1"),
+            ("failure_reset_after", "86401"),
+        )
+        for name, value in invalid_values:
+            with self.subTest(name=name, value=value), self.assertRaisesRegex(ValueError, name):
+                manager.settings({**main, name: value}, [], require_server=True)
+
     def test_load_uci_parses_export_through_mocked_command(self):
         exported = """package zju-connect
 config client 'main'

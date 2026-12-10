@@ -29,11 +29,31 @@
 | 运行依赖 | LuCI、rpcd、Python 3、ip-full、nftables、firewall4、kmod-tun、conntrack |
 | 自定义 TUN 路由 | IPv4；当前上游 TUN 尚不支持 IPv6 |
 
-Release 中的安装归档仅包含本应用，不包含 zju-connect 程序和依赖，也不作为 APK/IPK 软件包登记。APK/IPK 可使用仓库中的标准 LuCI Makefile，在对应版本的 OpenWrt SDK 或构建树中生成。
+Release 提供正式 APK 和 IPK 软件包，包管理器会记录文件、依赖及升级信息。软件包仅包含本应用；zju-connect 程序独立安装。安装软件包后无需使用 `tools/` 中的开发脚本。
 
 ## 安装
 
-### 方法一：从电脑通过 SSH 部署
+### 方法一：安装 APK / IPK
+
+从 [Release](https://github.com/kenvix/luci-app-zju-connect/releases/latest) 下载与系统包管理器匹配的文件，上传至路由器，以 root 身份安装。
+
+**APK 系统（例如 ImmortalWrt 25.12）：**
+
+```sh
+apk add --allow-untrusted ./luci-app-zju-connect-0.1.2-r2.apk
+```
+
+**opkg 系统：**
+
+```sh
+opkg install ./luci-app-zju-connect_0.1.2-r2_all.ipk
+```
+
+APK 为本项目自行构建的未签名软件包，安装时使用上述单次 `--allow-untrusted` 参数。依赖由固件的软件源提供；请先确保软件源可用。APK 使用 `noarch`，IPK 使用 `all`，上游程序仍需选择与路由器 CPU 匹配的版本。
+
+随后将对应架构的[官方 zju-connect Linux 程序](https://github.com/Mythologyli/zju-connect/releases)安装到 `/usr/bin/zju-connect` 并赋予执行权限。首次安装后客户端保持停用；升级保留现有 UCI 配置及持久会话。
+
+### 方法二：从电脑通过 SSH 部署源码
 
 电脑需要 Python 3、Git 和 OpenSSH，路由器需要 Python 3 及上述依赖。以下命令适用于 Windows PowerShell：
 
@@ -43,36 +63,11 @@ Set-Location luci-app-zju-connect
 python tools/deploy.py --host root@192.168.1.1 --port 22 --binary-version v1.3.1
 ```
 
-将地址和端口替换为实际 SSH 设置。部署使用现有 SSH 密钥，采用批处理认证，不会交互询问密码。
+将地址和端口替换为实际 SSH 设置。部署使用现有 SSH 密钥，采用批处理认证。
 
-`--binary-version v1.3.1` 会下载官方 **linux-amd64** 程序，适用于 x86_64。其他架构请先安装对应的[官方 Linux 程序](https://github.com/Mythologyli/zju-connect/releases)，再省略此参数：
+`--binary-version v1.3.1` 会下载官方 **linux-amd64** 程序，适用于 x86_64。其他架构请先安装对应的官方程序，再省略此参数。
 
-```powershell
-python tools/deploy.py --host root@192.168.1.1 --port 22
-```
-
-### 方法二：在路由器上安装 Release 归档
-
-从 [Release](https://github.com/kenvix/luci-app-zju-connect/releases/latest) 下载以下两个文件，并上传至路由器的同一个目录：
-
-- `luci-app-zju-connect-0.1.1-openwrt.tar.gz`
-- `install.py`
-
-以 root 身份在路由器上执行：
-
-```sh
-python3 install.py luci-app-zju-connect-0.1.1-openwrt.tar.gz
-```
-
-安装脚本会检查基本环境、保留已有 UCI 配置，并将被覆盖的文件备份到 root 的回收目录。它会注册启动脚本、重启 rpcd 以加载接口；首次安装后，VPN 客户端保持停用。
-
-若路由器使用 APK，可按需安装运行依赖：
-
-```sh
-apk add luci-base rpcd python3 ip-full nftables firewall4 kmod-tun conntrack
-```
-
-随后将对应架构的官方 zju-connect 程序安装到 `/usr/bin/zju-connect` 并赋予执行权限。
+源码部署不会登记为包管理器软件包。`tools/deploy.py`、`tools/package.py`、`tools/build_packages.py` 和 `tools/install.py` 仅用于开发、打包或安装。运行时的 Python 依赖来自 `/usr/libexec/zju-connect-manager`。
 
 ### 方法三：使用 OpenWrt 构建系统打包
 
@@ -149,9 +144,17 @@ aTrust 的资源授权及隧道节点仍由服务器决定；部分域名资源�
 
 密码及认证密钥以明文保存在受限配置文件中。交互认证响应通过 root 私有 Unix socket 提交，不写入 UCI。详细调试输出、PCAP、TLS 密钥和持久会话文件可能含敏感信息，应限制访问。
 
-客户端连续退出三次后停止重试，重新点击“连接”可再次尝试。TUN 连续就绪五分钟后重新计算失败次数。
+在 LuCI 的“高级”页可以设置自动恢复参数：
 
-升级会保留 UCI 配置。若升级前客户端已经运行，安装后应重新连接，以使用更新后的管理程序。
+| 参数 | 默认值 | 范围 |
+| --- | --- | --- |
+| 重试间隔 | 30 秒 | 1–3600 秒 |
+| 最大失败次数 | 3 次 | 0–1000；0 表示持续重试 |
+| 稳定运行后清零时间 | 300 秒 | 0–86400 秒；0 表示不自动清零 |
+
+客户端异常退出后，管理程序按设定间隔重新启动它。达到失败次数上限后停止重试，重新点击“连接”可再次尝试。TUN 连续就绪达到设定时间后，失败次数清零。管理程序自身尚未设置 procd 自动重启。
+
+软件包升级会保留 UCI 配置，并重启已启用的客户端以加载更新。持久会话仍有效时会复用 Cookie。
 
 ## 开发与测试
 
@@ -166,8 +169,19 @@ node --check htdocs/luci-static/resources/zju-connect/i18n.js
 生成安装归档：
 
 ```powershell
-python tools/package.py --output dist/luci-app-zju-connect-0.1.1-openwrt.tar.gz
+python tools/package.py --output dist/luci-app-zju-connect-0.1.2-openwrt.tar.gz
 ```
+
+直接生成正式软件包：
+
+```sh
+# 生成 IPK
+python3 tools/build_packages.py --ipk-only --output dist
+# 生成 IPK 和 APK；工具需包含官方 apk-tools 的 mkpkg 命令
+python3 tools/build_packages.py --apk-tool /path/to/host/apk --output dist
+```
+
+APK 构建需在能够执行相应 host apk 工具的 Linux 环境中运行。生成的软件包包含配置保留声明、安装和卸载脚本；不额外生成校验文件。
 
 `tests/integration_openwrt.py` 只允许在名称为 `zju-luci-test-20261210` 的专用网络命名空间中运行。它使用真实 ip/nft 命令检查自定义路由、直连例外、断线阻断、防火墙恢复，以及模拟客户端的认证提交和进程停止。
 

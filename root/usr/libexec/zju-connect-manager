@@ -129,6 +129,16 @@ def endpoint(value):
     return value
 
 
+def integer_option(config, name, default, minimum, maximum):
+    try:
+        value = int(config.get(name, default))
+    except (ValueError, TypeError):
+        raise ValueError(f'{name} must be an integer') from None
+    if not minimum <= value <= maximum:
+        raise ValueError(f'{name} must be between {minimum} and {maximum}')
+    return value
+
+
 def settings(main, sections, *, require_server=True):
     cfg = {}
     for field in schema()['fields']:
@@ -200,6 +210,9 @@ def settings(main, sections, *, require_server=True):
                 raise ValueError('Invalid static DNS hostname')
             cfg['custom_dns'].append(dict(host_name=host, ip=str(ipaddress.ip_address(row.get('ip', '')))))
     plan = {'mode': mode, 'enabled': boolean(main.get('enabled', '0')),
+            'retry_interval': integer_option(main, 'retry_interval', 30, 1, 3600),
+            'max_failures': integer_option(main, 'max_failures', 3, 0, 1000),
+            'failure_reset_after': integer_option(main, 'failure_reset_after', 300, 0, 86400),
             'kill_switch': boolean(main.get('kill_switch', '1')),
             'masquerade': boolean(main.get('masquerade', '1')),
             'networks': network_list(main.get('networks', [])),
@@ -401,6 +414,10 @@ class Supervisor:
         self.transient_secrets = []
         self.output_buffer = ''
         self.child_started_at = 0
+        self.retry_interval = plan.get('retry_interval', 30)
+        self.max_failures = plan.get('max_failures', 3)
+        self.failure_reset_after = plan.get('failure_reset_after', 300)
+        self.exit_error = ''
         self.sock = None
 
     def log(self, text):
@@ -439,6 +456,8 @@ class Supervisor:
                  'manager_pid': os.getpid(), 'interface_ready': online_interface(self.plan.get('tun_device', TUN)),
                  'tun_device': self.plan.get('tun_device', TUN),
                  'client_started_at': self.child_started_at,
+                 'retry_interval': self.retry_interval, 'max_failures': self.max_failures,
+                 'failure_reset_after': self.failure_reset_after,
                  'routing_mode': self.plan['mode'], 'version': self.caps['version'],
                  'time': int(time.time()), **extra}
         atomic(RUN / 'status.json', json.dumps(value))
@@ -483,8 +502,9 @@ class Supervisor:
             try:
                 while not self.stop:
                     if self.child is None and time.monotonic() >= next_start:
-                        if attempts >= 3:
-                            self.status(error='Three failed attempts. Start the service to retry.', exhausted=True)
+                        if self.max_failures and attempts >= self.max_failures:
+                            self.exit_error = 'Automatic retry limit reached. Start the service to retry.'
+                            self.status(error=self.exit_error, exhausted=True, retry_count=attempts)
                             break
                         attempts += 1
                         self.child_started_at = time.time()
@@ -520,10 +540,10 @@ class Supervisor:
                         self.child.stdin.close()
                         self.child.stdout.close()
                         self.child = None
-                        next_start = time.monotonic() + 30
+                        next_start = time.monotonic() + self.retry_interval
                     ready = self.child is not None and online_interface(self.plan.get('tun_device', TUN))
                     healthy_since = (healthy_since or time.monotonic()) if ready else None
-                    if healthy_since and time.monotonic() - healthy_since > 300:
+                    if self.failure_reset_after and healthy_since and time.monotonic() - healthy_since >= self.failure_reset_after:
                         attempts = 0
                     self.policy.update(ready)
                     self.status(retry_count=attempts)
@@ -542,7 +562,8 @@ class Supervisor:
                     Policy(current_plan).update(False, force=True)
                 except (ValueError, OSError, subprocess.SubprocessError):
                     self.policy.update(False, force=True)
-                self.status(stopped=True)
+                self.status(stopped=True, **({'error': self.exit_error, 'exhausted': True,
+                    'retry_count': attempts} if self.exit_error else {}))
                 self.sock.close()
 
 
@@ -645,8 +666,8 @@ def main():
         print(json.dumps(result, ensure_ascii=False))
         return
     action = sys.argv[1] if len(sys.argv) > 1 else ''
-    if action not in ('run', 'reconcile'):
-        raise ValueError('Usage: zju-connect-manager run|reconcile|rpc list|rpc call METHOD')
+    if action not in ('run', 'reconcile', 'cleanup'):
+        raise ValueError('Usage: zju-connect-manager run|reconcile|cleanup|rpc list|rpc call METHOD')
     private_dir(RUN)
     # Serializes policy mutations and prevents duplicate client processes.
     with (RUN / 'manager.lock').open('a') as lock:
@@ -663,7 +684,10 @@ def main():
                 time.sleep(0.2)
         main_cfg, sections = load_uci()
         cfg, plan = settings(main_cfg, sections, require_server=action == 'run')
-        if action == 'reconcile':
+        if action == 'cleanup':
+            plan['enabled'] = False
+            Policy(plan).update(False, force=True)
+        elif action == 'reconcile':
             Policy(plan).update(False, force=True)
         elif plan['enabled']:
             Policy(plan).update(False)

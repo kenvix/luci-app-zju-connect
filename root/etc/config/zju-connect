@@ -1,5 +1,8 @@
 config client 'main'
 	option enabled '0'
+	option retry_interval '30'
+	option max_failures '3'
+	option failure_reset_after '300'
 	option routing_mode 'custom'
 	option kill_switch '1'
 	option masquerade '1'

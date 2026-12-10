@@ -52,6 +52,15 @@ return view.extend({
 			easyconnect: tr('EasyConnect'), advanced: tr('Advanced'), diagnostics: tr('Diagnostics')
 		};
 		Object.keys(tabs).forEach(function(tab) { s.tab(tab, tabs[tab]); });
+		[
+			['retry_interval', 'Retry interval (seconds)', '30', 'and(uinteger,range(1,3600))', 'Wait this long after the client exits before restarting it.'],
+			['max_failures', 'Maximum failed attempts', '3', 'and(uinteger,range(0,1000))', '0 retries indefinitely. Reaching the limit stops automatic retries until the service is started again.'],
+			['failure_reset_after', 'Reset failures after stable operation (seconds)', '300', 'and(uinteger,range(0,86400))', 'Reset the failure counter after the TUN interface stays ready for this long. 0 disables the reset.']
+		].forEach(function(field) {
+			var option = s.taboption('advanced', form.Value, field[0], tr(field[1]));
+			option.default = field[2]; option.datatype = field[3]; option.rmempty = false;
+			option.description = tr(field[4]);
+		});
 		var o = s.taboption('connection', form.Flag, 'enabled', tr('Enable client'));
 		o.rmempty = false;
 		o.default = '0';
@@ -160,7 +169,7 @@ return view.extend({
 				tunnelValue.textContent = state.interface_ready ? tr('Ready') : tr('Unavailable');
 				bootValue.textContent = state.boot_enabled && state.client_enabled ? tr('Enabled') : tr('Disabled');
 				versionNode.textContent = caps.installed ? caps.version : tr('Binary not installed');
-				errorNode.textContent = state.error || '';
+				errorNode.textContent = state.error ? tr(state.error) : '';
 				errorNode.style.display = state.error ? '' : 'none';
 				logsNode.value = checked(values[1]).lines ? values[1].lines.join('\n') : '';
 				var captcha = checked(values[2]), image = captcha.image || '';
